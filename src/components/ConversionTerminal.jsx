@@ -1,10 +1,12 @@
 "use client";
 
 import { useRef, useState } from "react";
+import Papa from "papaparse";
 import { ArrowRight, CheckCircle2, FileSpreadsheet, Loader2, UploadCloud } from "lucide-react";
 
 const CRM_OPTIONS = ["GoHighLevel", "Zenoti", "Boulevard", "Mindbody", "Other"];
 const MAX_FILE_SIZE = 10 * 1024 * 1024;
+const BATCH_SIZE = 50;
 const RETRY_QUEUE_KEY = "aivanta-intake-retry-queue";
 const PHONE_PATTERN = /^\+?[0-9\s().-]{7,20}$/;
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -19,7 +21,7 @@ function queueSubmission(payload) {
       JSON.stringify([...nextQueue, { ...payload, queued_at: new Date().toISOString() }].slice(-25)),
     );
   } catch {
-    // A private browsing context can deny localStorage; the success path remains available.
+    // Private browsing context can deny localStorage
   }
 }
 
@@ -27,6 +29,7 @@ export default function ConversionTerminal() {
   const fileInputRef = useRef(null);
   const [submitted, setSubmitted] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [progressText, setProgressText] = useState("");
   const [file, setFile] = useState(null);
   const [fileError, setFileError] = useState("");
   const [validationError, setValidationError] = useState("");
@@ -48,14 +51,32 @@ export default function ConversionTerminal() {
     setFile(nextFile);
   }
 
+  function parseCsvClientSide(csvFile) {
+    return new Promise((resolve, reject) => {
+      Papa.parse(csvFile, {
+        header: true,
+        skipEmptyLines: true,
+        complete: (results) => resolve(results.data || []),
+        error: (err) => reject(err),
+      });
+    });
+  }
+
   async function handleSubmit(event) {
     event.preventDefault();
     if (isSubmitting) return;
     setValidationError("");
+    setFileError("");
+
     const form = event.currentTarget;
     const formData = new FormData(form);
+    const practiceName = String(formData.get("practice_name") || "").trim();
+    const ownerName = String(formData.get("owner_name") || "").trim();
     const email = String(formData.get("email") || "").trim();
     const phone = String(formData.get("phone") || "").trim();
+    const crmType = String(formData.get("crm_type") || "Other");
+    const leadCount = Number(formData.get("lead_count") || 0);
+    const avgLtv = Number(formData.get("avg_ltv") || 0);
 
     if (!EMAIL_PATTERN.test(email)) {
       setValidationError("Enter a valid email address.");
@@ -65,43 +86,75 @@ export default function ConversionTerminal() {
       setValidationError("Enter a valid phone number.");
       return;
     }
-    if (fileError) return;
     if (!file) {
-      setFileError("Attach a CSV, XLS, or XLSX file before submitting.");
+      setFileError("Attach a CSV file before submitting.");
       return;
     }
 
-    const payload = {
-      medspa_name: String(formData.get("practice_name") || "").trim(),
-      owner_email: email,
-      crm_type: String(formData.get("crm_type") || "Other"),
-      lead_count: Number(formData.get("lead_count") || 0),
-      avg_ltv: Number(formData.get("avg_ltv") || 0),
-      has_csv_attached: Boolean(file),
-    };
-
     setIsSubmitting(true);
-    const endpoint = "/api/intake";
-    const controller = new AbortController();
-    const timeout = window.setTimeout(() => controller.abort(), 12000);
+    setProgressText("PARSING_CRM_EXPORT...");
 
     try {
-      const requestBody = new FormData();
-      Object.entries(payload).forEach(([key, value]) => requestBody.append(key, String(value)));
-      requestBody.append("file", file);
+      const rawRows = await parseCsvClientSide(file);
+      if (!rawRows.length) {
+        throw new Error("The uploaded CSV contains zero data rows.");
+      }
 
-      const response = await fetch(endpoint, {
-        method: "POST",
-        body: requestBody,
-        signal: controller.signal,
+      // Normalize variable CRM headers + attach practice-level form data
+      const formattedRecords = rawRows.map((row) => {
+        const leadName =
+          row.Name ||
+          row.name ||
+          row["Full Name"] ||
+          [row["First Name"] || row.first_name, row["Last Name"] || row.last_name].filter(Boolean).join(" ") ||
+          practiceName;
+        const leadEmail = row.Email || row.email || row["Email Address"] || email;
+        const leadPhone = String(row.Phone || row.phone || row["Phone Number"] || row.Mobile || phone);
+
+        return {
+          Name: String(leadName).trim(),
+          Email: String(leadEmail).trim(),
+          Phone: leadPhone.trim(),
+          CRM: String(row.CRM || crmType),
+          average_ltv: parseFloat(row.average_ltv ?? avgLtv) || 0,
+          dormant_leads_count: parseInt(row.dormant_leads_count ?? leadCount, 10) || rawRows.length,
+          metadata: JSON.stringify({
+            practice_name: practiceName,
+            owner_name: ownerName,
+            owner_email: email,
+            owner_phone: phone,
+            raw_row: row,
+          }),
+        };
       });
-      if (!response.ok) throw new Error(`Intake request failed with status ${response.status}`);
-    } catch {
-      queueSubmission(payload);
-    } finally {
-      window.clearTimeout(timeout);
-      setIsSubmitting(false);
+
+      // Chunk into batches of 50 to stay well under Vercel serverless limits
+      const batches = [];
+      for (let i = 0; i < formattedRecords.length; i += BATCH_SIZE) {
+        batches.push(formattedRecords.slice(i, i + BATCH_SIZE));
+      }
+
+      for (let i = 0; i < batches.length; i++) {
+        setProgressText(`INGESTING_BATCH_${i + 1}_OF_${batches.length}...`);
+        const response = await fetch("/api/intake", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ records: batches[i] }),
+        });
+
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || data.success === false) {
+          throw new Error(data.error || data.details || `Batch ${i + 1} failed (${response.status})`);
+        }
+      }
+
       setSubmitted(true);
+    } catch (err) {
+      queueSubmission({ practiceName, email, crmType, leadCount, avgLtv });
+      setValidationError(err.message || "Ingestion failed. Check Appwrite credentials or CSV format.");
+    } finally {
+      setIsSubmitting(false);
+      setProgressText("");
     }
   }
 
@@ -110,6 +163,7 @@ export default function ConversionTerminal() {
     setFile(null);
     setValidationError("");
     setFileError("");
+    setProgressText("");
   }
 
   return (
@@ -151,12 +205,12 @@ export default function ConversionTerminal() {
                 className={`flex cursor-pointer items-center gap-3 border border-dashed px-4 py-4 font-mono text-[10px] transition sm:col-span-2 ${isDragging ? "border-cyan-300 bg-cyan-400/10 text-cyan-300" : "border-zinc-700 text-zinc-500 hover:border-cyan-400/60 hover:text-cyan-300"}`}
               >
                 {file ? <FileSpreadsheet size={16} /> : <UploadCloud size={16} />}
-                <span>{file ? file.name : "Drop lead export here or click to browse (CSV, XLS, XLSX; max 10MB)"}</span>
-                <input ref={fileInputRef} name="lead_export" type="file" accept=".csv,.xls,.xlsx" className="hidden" onChange={(event) => selectFile(event.target.files[0])} />
+                <span>{file ? file.name : "Drop lead export here or click to browse (CSV; max 10MB)"}</span>
+                <input ref={fileInputRef} name="lead_export" type="file" accept=".csv" className="hidden" onChange={(event) => selectFile(event.target.files[0])} />
               </div>
               {(fileError || validationError) && <p role="alert" className="font-mono text-[10px] tracking-wide text-red-400 sm:col-span-2">{fileError || validationError}</p>}
               <button disabled={isSubmitting} type="submit" className="group flex items-center justify-center gap-3 bg-cyan-300 px-5 py-4 font-mono text-[10px] font-bold tracking-wider text-zinc-950 transition hover:bg-cyan-200 disabled:cursor-wait disabled:opacity-70 sm:col-span-2">
-                {isSubmitting ? <><Loader2 size={15} className="animate-spin" /> CONNECTING_TO_AI_AUDIT_ENGINE...</> : <>[INITIALIZE_SYSTEM_AUDIT] <ArrowRight size={14} className="transition-transform group-hover:translate-x-1" /></>}
+                {isSubmitting ? <><Loader2 size={15} className="animate-spin" /> {progressText || "CONNECTING_TO_AI_AUDIT_ENGINE..."}</> : <>[INITIALIZE_SYSTEM_AUDIT] <ArrowRight size={14} className="transition-transform group-hover:translate-x-1" /></>}
               </button>
             </form>
           </>
