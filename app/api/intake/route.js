@@ -3,45 +3,71 @@ import { Client, Databases, ID } from "node-appwrite";
 
 export async function POST(req) {
   try {
-    const { records } = await req.json();
+    const body = await req.json();
+    const { records, clientInfo, clientId: existingClientId } = body;
 
     if (!records || !Array.isArray(records)) {
-      return NextResponse.json({ success: false, error: "Invalid payload format" }, { status: 400 });
+      return NextResponse.json(
+        { success: false, error: "Invalid payload format: missing records array." },
+        { status: 400 }
+      );
     }
 
-    if (!process.env.APPWRITE_ENDPOINT || !process.env.APPWRITE_API_KEY || !process.env.APPWRITE_PROJECT_ID) {
+    const {
+      APPWRITE_ENDPOINT,
+      APPWRITE_PROJECT_ID,
+      APPWRITE_API_KEY,
+      APPWRITE_DATABASE_ID,
+      APPWRITE_CLIENTS_TABLE_ID,
+      APPWRITE_LEADS_TABLE_ID,
+    } = process.env;
+
+    if (!APPWRITE_ENDPOINT || !APPWRITE_PROJECT_ID || !APPWRITE_API_KEY) {
       throw new Error("Missing Appwrite connection environment variables.");
+    }
+    if (!APPWRITE_DATABASE_ID || !APPWRITE_LEADS_TABLE_ID) {
+      throw new Error("Missing APPWRITE_DATABASE_ID or APPWRITE_LEADS_TABLE_ID.");
     }
 
     const client = new Client()
-      .setEndpoint(process.env.APPWRITE_ENDPOINT)
-      .setProject(process.env.APPWRITE_PROJECT_ID)
-      .setKey(process.env.APPWRITE_API_KEY);
+      .setEndpoint(APPWRITE_ENDPOINT)
+      .setProject(APPWRITE_PROJECT_ID)
+      .setKey(APPWRITE_API_KEY);
 
     const databases = new Databases(client);
 
-    // Adjusted to match your specific custom environment variables
-    const DATABASE_ID = process.env.APPWRITE_DATABASE_ID;
-    const COLLECTION_ID = process.env.APPWRITE_LEADS_TABLE_ID;
+    // 1. On Batch 1, create the parent MedSpa record in the Clients table
+    let resolvedClientId = existingClientId || "";
 
-    if (!DATABASE_ID || !COLLECTION_ID) {
-      throw new Error("Missing Database ID or Leads Table ID environment variables.");
-    }
-
-    // Insert the batch of records concurrently
-    const insertPromises = records.map((record) => {
-      return databases.createDocument(
-        DATABASE_ID,
-        COLLECTION_ID,
+    if (!resolvedClientId && clientInfo && APPWRITE_CLIENTS_TABLE_ID) {
+      const clientDoc = await databases.createDocument(
+        APPWRITE_DATABASE_ID,
+        APPWRITE_CLIENTS_TABLE_ID,
         ID.unique(),
         {
-          Name: record.Name,
-          Email: record.Email,
-          Phone: record.Phone,
-          CRM: record.CRM,
-          average_ltv: record.average_ltv,
-          dormant_leads_count: record.dormant_leads_count,
-          metadata: record.metadata
+          Name: String(clientInfo.practice_name || "").trim(),
+          Email: String(clientInfo.owner_email || "").trim(),
+          CRM: String(clientInfo.crm_type || "Other").trim(),
+          average_ltv: parseFloat(clientInfo.avg_ltv) || 0,
+        }
+      );
+      resolvedClientId = clientDoc.$id;
+    }
+
+    // 2. Insert the batch of CSV leads into the Leads table using your exact columns
+    const insertPromises = records.map((record) => {
+      return databases.createDocument(
+        APPWRITE_DATABASE_ID,
+        APPWRITE_LEADS_TABLE_ID,
+        ID.unique(),
+        {
+          ClientID: resolvedClientId,
+          Name: String(record.Name || "").trim(),
+          Email: String(record.Email || "").trim(),
+          Phone: String(record.Phone || "").trim(),
+          raw_data: typeof record.raw_data === "string"
+            ? record.raw_data
+            : JSON.stringify(record.raw_data || {}),
         }
       );
     });
@@ -49,10 +75,13 @@ export async function POST(req) {
     const results = await Promise.all(insertPromises);
 
     return NextResponse.json(
-      { success: true, message: `Batch of ${results.length} leads inserted` },
+      {
+        success: true,
+        clientId: resolvedClientId,
+        message: `Batch of ${results.length} leads inserted`,
+      },
       { status: 200 }
     );
-
   } catch (error) {
     console.error("Intake Route Error:", error);
     return NextResponse.json(

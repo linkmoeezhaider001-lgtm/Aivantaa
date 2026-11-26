@@ -10,7 +10,7 @@ const BATCH_SIZE = 50;
 const RETRY_QUEUE_KEY = "aivanta-intake-retry-queue";
 const PHONE_PATTERN = /^\+?[0-9\s().-]{7,20}$/;
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const ACCEPTED_FILE_PATTERN = /\.(csv|xls|xlsx)$/i;
+const ACCEPTED_FILE_PATTERN = /\.csv$/i;
 
 function queueSubmission(payload) {
   try {
@@ -40,7 +40,7 @@ export default function ConversionTerminal() {
     if (!nextFile) return;
     if (!ACCEPTED_FILE_PATTERN.test(nextFile.name)) {
       setFile(null);
-      setFileError("Upload a CSV, XLS, or XLSX file.");
+      setFileError("Upload a CSV file.");
       return;
     }
     if (nextFile.size > MAX_FILE_SIZE) {
@@ -100,51 +100,62 @@ export default function ConversionTerminal() {
         throw new Error("The uploaded CSV contains zero data rows.");
       }
 
-      // Normalize variable CRM headers + attach practice-level form data
+      // Normalize variable CRM headers into Leads table columns + pack full row into raw_data
       const formattedRecords = rawRows.map((row) => {
         const leadName =
           row.Name ||
           row.name ||
           row["Full Name"] ||
           [row["First Name"] || row.first_name, row["Last Name"] || row.last_name].filter(Boolean).join(" ") ||
-          practiceName;
-        const leadEmail = row.Email || row.email || row["Email Address"] || email;
-        const leadPhone = String(row.Phone || row.phone || row["Phone Number"] || row.Mobile || phone);
+          "Unknown Lead";
+        const leadEmail = row.Email || row.email || row["Email Address"] || "";
+        const leadPhone = String(row.Phone || row.phone || row["Phone Number"] || row.Mobile || "");
 
         return {
           Name: String(leadName).trim(),
           Email: String(leadEmail).trim(),
           Phone: leadPhone.trim(),
-          CRM: String(row.CRM || crmType),
-          average_ltv: parseFloat(row.average_ltv ?? avgLtv) || 0,
-          dormant_leads_count: parseInt(row.dormant_leads_count ?? leadCount, 10) || rawRows.length,
-          metadata: JSON.stringify({
-            practice_name: practiceName,
-            owner_name: ownerName,
-            owner_email: email,
-            owner_phone: phone,
-            raw_row: row,
-          }),
+          raw_data: JSON.stringify(row),
         };
       });
 
-      // Chunk into batches of 50 to stay well under Vercel serverless limits
       const batches = [];
       for (let i = 0; i < formattedRecords.length; i += BATCH_SIZE) {
         batches.push(formattedRecords.slice(i, i + BATCH_SIZE));
       }
 
+      const clientInfo = {
+        practice_name: practiceName,
+        owner_name: ownerName,
+        owner_email: email,
+        owner_phone: phone,
+        crm_type: crmType,
+        lead_count: leadCount || rawRows.length,
+        avg_ltv: avgLtv,
+      };
+
+      let clientId = "";
+
       for (let i = 0; i < batches.length; i++) {
         setProgressText(`INGESTING_BATCH_${i + 1}_OF_${batches.length}...`);
+
         const response = await fetch("/api/intake", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ records: batches[i] }),
+          body: JSON.stringify({
+            records: batches[i],
+            clientInfo: i === 0 ? clientInfo : undefined,
+            clientId: clientId || undefined,
+          }),
         });
 
         const data = await response.json().catch(() => ({}));
         if (!response.ok || data.success === false) {
-          throw new Error(data.error || data.details || `Batch ${i + 1} failed (${response.status})`);
+          throw new Error(data.error || `Batch ${i + 1} failed (${response.status})`);
+        }
+
+        if (data.clientId) {
+          clientId = data.clientId;
         }
       }
 
