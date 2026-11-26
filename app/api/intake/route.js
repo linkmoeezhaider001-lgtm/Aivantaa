@@ -40,19 +40,20 @@ export async function POST(req) {
     let resolvedClientId = existingClientId || "";
 
     if (!resolvedClientId && clientInfo && APPWRITE_CLIENTS_TABLE_ID) {
-      const clientDoc = await databases.createDocument(
-        APPWRITE_DATABASE_ID,
-        APPWRITE_CLIENTS_TABLE_ID,
-        ID.unique(),
-        {
-          Name: String(clientInfo.practice_name || "").trim(),
-          Email: String(clientInfo.owner_email || "").trim(),
-          CRM: String(clientInfo.crm_type || "Other").trim(),
-          average_ltv: parseFloat(clientInfo.avg_ltv) || 0,
-        }
-      );
-      resolvedClientId = clientDoc.$id;
-    }
+        const clientDoc = await databases.createDocument(
+          APPWRITE_DATABASE_ID,
+          APPWRITE_CLIENTS_TABLE_ID,
+          ID.unique(),
+          {
+            Name: String(clientInfo.practice_name || "").trim(),
+            Email: String(clientInfo.owner_email || "").trim(),
+            CRM: String(clientInfo.crm_type || "Other").trim(),
+            average_ltv: parseFloat(clientInfo.avg_ltv) || 0,
+            dormant_leads_count: parseInt(clientInfo.lead_count, 10) || 0,
+          }
+        );
+        resolvedClientId = clientDoc.$id;
+      }
 
     // 2. Insert the batch of CSV leads into the Leads table using your exact columns
     const insertPromises = records.map((record) => {
