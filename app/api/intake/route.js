@@ -39,7 +39,7 @@ export async function POST(req) {
     // 1. On Batch 1, create the parent MedSpa record in the Clients table
     let resolvedClientId = existingClientId || "";
 
-    if (!resolvedClientId && clientInfo && APPWRITE_CLIENTS_TABLE_ID) {
+  if (!resolvedClientId && clientInfo && APPWRITE_CLIENTS_TABLE_ID) {
         const clientDoc = await databases.createDocument(
           APPWRITE_DATABASE_ID,
           APPWRITE_CLIENTS_TABLE_ID,
@@ -47,6 +47,7 @@ export async function POST(req) {
           {
             Name: String(clientInfo.practice_name || "").trim(),
             Email: String(clientInfo.owner_email || "").trim(),
+            Phone: String(clientInfo.owner_phone || "").trim(),
             CRM: String(clientInfo.crm_type || "Other").trim(),
             average_ltv: parseFloat(clientInfo.avg_ltv) || 0,
             dormant_leads_count: parseInt(clientInfo.lead_count, 10) || 0,
